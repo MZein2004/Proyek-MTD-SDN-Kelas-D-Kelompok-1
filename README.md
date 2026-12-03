@@ -12,6 +12,7 @@ Repositori proyek **Moving Target Defense (MTD) Berbasis SDN melalui Mutasi Alam
 ---
 
 ## 2. Struktur Direktori Proyek
+* `mtd-sdn/` - Folder induk proyek untuk sub-folder dibawah. 
 * `common/` — Modul pembantu (*helper*), pemetaan topologi, dan logika detektor pemindaian (*port/IP scan*).
 * `controller/` — Aplikasi utama kontroler Ryu (`rhm.py`) untuk translasi vIP $\leftrightarrow$ IP asli, mutasi IP acak, dan pembaruan DNS dinamis.
 * `topology/` — Skrip topologi kustom Mininet (`topo.py`: 1 *core switch* `s1`, 6 *edge switch* `s2`–`s7`, 18 host).
