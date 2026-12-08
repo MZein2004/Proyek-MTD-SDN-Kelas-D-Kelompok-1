@@ -1,0 +1,5 @@
+loading app controller.rhm
+loading app ryu.controller.ofp_handler
+instantiating app controller.rhm of RHMController
+[RHM] Kontroler aktif dalam mode: STATIC
+instantiating app ryu.controller.ofp_handler of OFPHandler

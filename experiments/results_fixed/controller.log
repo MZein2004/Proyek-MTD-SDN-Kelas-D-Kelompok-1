@@ -1,0 +1,24 @@
+loading app controller.rhm
+loading app ryu.controller.ofp_handler
+instantiating app controller.rhm of RHMController
+[RHM #1] Mutasi (initial_boot) -> server.mtd.local (10.0.0.18) kini beralamat vIP 10.0.1.123
+[RHM] Kontroler aktif dalam mode: FIXED
+instantiating app ryu.controller.ofp_handler of OFPHandler
+[RHM #2] Mutasi (interval_15s) -> server.mtd.local (10.0.0.18) kini beralamat vIP 10.0.1.54
+[RHM #3] Mutasi (interval_15s) -> server.mtd.local (10.0.0.18) kini beralamat vIP 10.0.1.216
+[RHM #4] Mutasi (interval_15s) -> server.mtd.local (10.0.0.18) kini beralamat vIP 10.0.1.51
+[RHM #5] Mutasi (interval_15s) -> server.mtd.local (10.0.0.18) kini beralamat vIP 10.0.1.71
+[RHM #6] Mutasi (interval_15s) -> server.mtd.local (10.0.0.18) kini beralamat vIP 10.0.1.71
+[RHM #7] Mutasi (interval_15s) -> server.mtd.local (10.0.0.18) kini beralamat vIP 10.0.1.182
+[RHM #8] Mutasi (interval_15s) -> server.mtd.local (10.0.0.18) kini beralamat vIP 10.0.1.127
+[RHM #9] Mutasi (interval_15s) -> server.mtd.local (10.0.0.18) kini beralamat vIP 10.0.1.37
+[RHM #10] Mutasi (interval_15s) -> server.mtd.local (10.0.0.18) kini beralamat vIP 10.0.1.148
+[RHM #11] Mutasi (interval_15s) -> server.mtd.local (10.0.0.18) kini beralamat vIP 10.0.1.31
+[RHM #12] Mutasi (interval_15s) -> server.mtd.local (10.0.0.18) kini beralamat vIP 10.0.1.173
+[RHM #13] Mutasi (interval_15s) -> server.mtd.local (10.0.0.18) kini beralamat vIP 10.0.1.234
+[RHM #14] Mutasi (interval_15s) -> server.mtd.local (10.0.0.18) kini beralamat vIP 10.0.1.34
+[RHM #15] Mutasi (interval_15s) -> server.mtd.local (10.0.0.18) kini beralamat vIP 10.0.1.47
+[RHM #16] Mutasi (interval_15s) -> server.mtd.local (10.0.0.18) kini beralamat vIP 10.0.1.110
+[RHM #17] Mutasi (interval_15s) -> server.mtd.local (10.0.0.18) kini beralamat vIP 10.0.1.116
+[RHM #18] Mutasi (interval_15s) -> server.mtd.local (10.0.0.18) kini beralamat vIP 10.0.1.161
+[RHM #19] Mutasi (interval_15s) -> server.mtd.local (10.0.0.18) kini beralamat vIP 10.0.1.19
