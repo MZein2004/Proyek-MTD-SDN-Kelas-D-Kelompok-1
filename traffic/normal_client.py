@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 import csv
+import os
 import socket
+import sys
 import time
 import urllib.request
-import sys
 
 DOMAIN = "server.mtd.local"
 PORT = 8080
@@ -29,6 +30,9 @@ def run_client(duration_sec=60, interval_sec=1.0, out_csv="/tmp/normal_traffic.c
         rows.append([round(time.time() - start, 2), resolved_ip, status, round(latency_ms, 2)])
         time.sleep(interval_sec)
 
+    out_dir = os.path.dirname(out_csv)
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
     with open(out_csv, "w", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(["elapsed_s", "resolved_ip", "status", "latency_ms"])
