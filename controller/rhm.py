@@ -1,10 +1,9 @@
 import os
 import random
-import signal
 import time
 from ryu.base import app_manager
 from ryu.controller import ofp_event
-from ryu.controller.handler import CONFIG_DISPATCHER, MAIN_DISPATCHER, set_ev_cls
+from ryu.controller.handler import CONFIG_DISPATCHER, MAIN_DISPATCHER, DEAD_DISPATCHER, set_ev_cls
 from ryu.ofproto import ofproto_v1_3
 from ryu.lib.packet import packet, ethernet, arp, ipv4, tcp, ether_types
 from ryu.lib import hub
@@ -16,7 +15,8 @@ from common.config import (
 from common.detector import ScanDetector
 
 MTD_HOSTS_PATH = "/tmp/mtd_dns/hosts"
-DNSMASQ_PID_PATH = "/tmp/mtd_dnsmasq.pid"
+GRACE_IDLE = 30
+GRACE_HARD = 300
 
 
 class RHMController(app_manager.RyuApp):
@@ -25,14 +25,18 @@ class RHMController(app_manager.RyuApp):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.mode = os.getenv("RHM_MODE", "adaptive").lower()
+        self.fixed_t = float(os.getenv("RHM_T", FIXED_MUTATION_INTERVAL))
         self.datapaths = {}
         self.mac_to_port = {}
         self.real_to_vip = {}
         self.vip_to_real = {}
+        self.grace_vips = {}      # old_vip -> (real_ip, expire_ts)
+        self.active_peers = set() # (src_ip, vip) yang sudah berkomunikasi
         self.rip_to_mac = {}
         self.detector = ScanDetector()
-        self.current_interval = FIXED_MUTATION_INTERVAL
+        self.current_interval = self.fixed_t if self.mode == "fixed" else ADAPTIVE_MAX_INTERVAL
         self.last_mutation = time.time()
+        self.alert_until = 0.0
         self.mutation_count = 0
 
         for _, info in HOST_MAP.items():
@@ -41,8 +45,7 @@ class RHMController(app_manager.RyuApp):
             self.rip_to_mac[rip] = info.get("mac", f"00:00:00:00:00:{host_idx:02x}")
 
         self._init_ip_mapping()
-        if self.mode in ("fixed", "adaptive"):
-            self.mutation_thread = hub.spawn(self._mutation_loop)
+        self.monitor_thread = hub.spawn(self._monitor_loop)
         self.logger.info(f"[RHM] Kontroler aktif dalam mode: {self.mode.upper()}")
 
     def _init_ip_mapping(self):
@@ -56,8 +59,18 @@ class RHMController(app_manager.RyuApp):
             self._update_dns_record()
 
     def _mutate_ips(self, reason="timer"):
-        available_pool = [ip for ip in VIRTUAL_POOL if ip != DNS_SERVER_IP]
+        t0 = time.perf_counter()
+        now = time.time()
+        self.grace_vips = {v: info for v, info in self.grace_vips.items() if info[1] > now}
+
+        available_pool = [ip for ip in VIRTUAL_POOL if ip != DNS_SERVER_IP and ip not in self.grace_vips]
         candidates = random.sample(available_pool, len(HOST_MAP))
+
+        # Simpan vIP lama ke masa tenggang untuk menjaga sesi panjang
+        for old_vip, rip in self.vip_to_real.items():
+            if rip != DNS_SERVER_IP and old_vip != rip:
+                self.grace_vips[old_vip] = (rip, now + GRACE_HARD)
+
         self.real_to_vip.clear()
         self.vip_to_real.clear()
 
@@ -71,12 +84,13 @@ class RHMController(app_manager.RyuApp):
                 self.vip_to_real[vip] = rip
 
         self.mutation_count += 1
-        self.last_mutation = time.time()
+        self.last_mutation = now
         self._update_dns_record()
+        dur_ms = (time.perf_counter() - t0) * 1000.0
         target_rip = HOST_MAP[TARGET_SERVER_HOST]["real_ip"]
         self.logger.info(
-            f"[RHM #{self.mutation_count}] Mutasi ({reason}) -> "
-            f"{TARGET_DOMAIN} ({target_rip}) kini beralamat vIP {self.real_to_vip[target_rip]}"
+            f"[RHM #{self.mutation_count}] MUTASI reason={reason} durasi_ms={dur_ms:.2f} t={now:.3f} "
+            f"target={TARGET_DOMAIN}->{self.real_to_vip[target_rip]}"
         )
 
     def _update_dns_record(self):
@@ -94,20 +108,26 @@ class RHMController(app_manager.RyuApp):
         except Exception as e:
             self.logger.warning(f"Gagal memperbarui DNS: {e}")
 
-    def _mutation_loop(self):
+    def _monitor_loop(self):
+        tick = 0
         while True:
             hub.sleep(1.0)
-            elapsed = time.time() - self.last_mutation
-            if elapsed >= self.current_interval:
-                self._mutate_ips(reason=f"interval_{self.current_interval:.0f}s")
-                if self.mode == "adaptive" and self.current_interval < ADAPTIVE_MAX_INTERVAL:
-                    self.current_interval = min(ADAPTIVE_MAX_INTERVAL, self.current_interval + 3.0)
+            tick += 1
+            now = time.time()
+
+            if self.mode in ("fixed", "adaptive"):
+                if self.mode == "adaptive" and now >= self.alert_until:
+                    self.current_interval = ADAPTIVE_MAX_INTERVAL
+                if now - self.last_mutation >= self.current_interval:
+                    self._mutate_ips(reason=f"interval_{self.current_interval:.0f}s")
+
+            # Rekam okupansi tabel flow setiap 5 detik untuk semua mode
+            if tick % 5 == 0:
+                for dp in list(self.datapaths.values()):
+                    dp.send_msg(dp.ofproto_parser.OFPTableStatsRequest(dp, 0))
 
     def _prepopulate_mac_table(self, dpid):
         self.mac_to_port.setdefault(dpid, {})
-        # Topologi tree: s1 (dpid=1) terhubung ke s2..s7 pada port 1..6
-        # Setiap edge switch s2..s7 (dpid=2..7) terhubung ke s1 pada port 1,
-        # dan host-hostnya pada port 2, 3, 4.
         for h_idx in range(1, 19):
             mac = f"00:00:00:00:00:{h_idx:02x}"
             edge_dpid = ((h_idx - 1) // 3) + 2
@@ -126,9 +146,17 @@ class RHMController(app_manager.RyuApp):
         self._prepopulate_mac_table(dp.id)
         ofp = dp.ofproto
         parser = dp.ofproto_parser
-        match = parser.OFPMatch()
-        actions = [parser.OFPActionOutput(ofp.OFPP_CONTROLLER, ofp.OFPCML_NO_BUFFER)]
-        self.add_flow(dp, 0, match, actions)
+        self.add_flow(dp, 0, parser.OFPMatch(), [parser.OFPActionOutput(ofp.OFPP_CONTROLLER, ofp.OFPCML_NO_BUFFER)])
+
+    @set_ev_cls(ofp_event.EventOFPStateChange, [MAIN_DISPATCHER, DEAD_DISPATCHER])
+    def state_change_handler(self, ev):
+        if ev.state == DEAD_DISPATCHER:
+            self.datapaths.pop(ev.datapath.id, None)
+
+    @set_ev_cls(ofp_event.EventOFPTableStatsReply, MAIN_DISPATCHER)
+    def table_stats_handler(self, ev):
+        active = ev.msg.body[0].active_count if ev.msg.body else 0
+        self.logger.info(f"[OCC] dpid={ev.msg.datapath.id} active={active} t={time.time():.3f}")
 
     def add_flow(self, dp, priority, match, actions, idle_timeout=0, hard_timeout=0):
         ofp = dp.ofproto
@@ -140,13 +168,20 @@ class RHMController(app_manager.RyuApp):
         )
         dp.send_msg(mod)
 
+    def _resolve_target_rip(self, dst_ip, src_ip):
+        if dst_ip in self.vip_to_real:
+            return self.vip_to_real[dst_ip], False
+        if dst_ip in self.grace_vips:
+            rip, exp = self.grace_vips[dst_ip]
+            if exp > time.time() and (src_ip, dst_ip) in self.active_peers:
+                return rip, True
+        return None, False
+
     def _reply_proxy_arp(self, dp, in_port, eth_pkt, arp_pkt):
         target_ip = arp_pkt.dst_ip
-        if target_ip in self.vip_to_real:
-            real_ip = self.vip_to_real[target_ip]
-            target_mac = self.rip_to_mac.get(real_ip, "00:00:00:00:00:12")
-        elif target_ip in VIRTUAL_POOL:
-            target_mac = "00:00:00:00:00:12"
+        rip, _ = self._resolve_target_rip(target_ip, arp_pkt.src_ip)
+        if rip:
+            target_mac = self.rip_to_mac.get(rip, "00:00:00:00:00:12")
         elif target_ip in self.rip_to_mac:
             target_mac = self.rip_to_mac[target_ip]
         else:
@@ -155,23 +190,15 @@ class RHMController(app_manager.RyuApp):
         ofp = dp.ofproto
         parser = dp.ofproto_parser
         reply = packet.Packet()
-        reply.add_protocol(ethernet.ethernet(
-            ethertype=ether_types.ETH_TYPE_ARP,
-            dst=eth_pkt.src,
-            src=target_mac
-        ))
+        reply.add_protocol(ethernet.ethernet(ethertype=ether_types.ETH_TYPE_ARP, dst=eth_pkt.src, src=target_mac))
         reply.add_protocol(arp.arp(
-            opcode=arp.ARP_REPLY,
-            src_mac=target_mac,
-            src_ip=target_ip,
-            dst_mac=arp_pkt.src_mac,
-            dst_ip=arp_pkt.src_ip
+            opcode=arp.ARP_REPLY, src_mac=target_mac, src_ip=target_ip,
+            dst_mac=arp_pkt.src_mac, dst_ip=arp_pkt.src_ip
         ))
         reply.serialize()
-        actions = [parser.OFPActionOutput(in_port)]
         out = parser.OFPPacketOut(
             datapath=dp, buffer_id=ofp.OFP_NO_BUFFER,
-            in_port=ofp.OFPP_CONTROLLER, actions=actions, data=reply.data
+            in_port=ofp.OFPP_CONTROLLER, actions=[parser.OFPActionOutput(in_port)], data=reply.data
         )
         dp.send_msg(out)
         return True
@@ -205,19 +232,30 @@ class RHMController(app_manager.RyuApp):
             dst_port = tcp_pkt.dst_port if tcp_pkt else 0
             target_sig = f"{ip_pkt.dst}:{dst_port}"
             if self.detector.record_probe(ip_pkt.src, target_sig):
+                now = time.time()
+                if now >= self.alert_until:
+                    self.logger.warning(f"[SCAN] src={ip_pkt.src} t={now:.3f}")
                 self.current_interval = ADAPTIVE_MIN_INTERVAL
+                self.alert_until = now + 60.0
                 self._mutate_ips(reason=f"scan_detected_from_{ip_pkt.src}")
 
         actions = []
         target_rip = HOST_MAP[TARGET_SERVER_HOST]["real_ip"]
+        is_grace_flow = False
+
         if ip_pkt and self.mode != "static":
             dst_ip = ip_pkt.dst
             src_ip = ip_pkt.src
-            # Translasi 2 arah untuk layanan target (vIP <-> 10.0.0.18)
-            if dst_ip in self.vip_to_real and self.vip_to_real[dst_ip] == target_rip and dst_ip != target_rip:
+            resolved_rip, is_grace_flow = self._resolve_target_rip(dst_ip, src_ip)
+
+            if resolved_rip == target_rip and dst_ip != target_rip:
+                self.active_peers.add((src_ip, dst_ip))
                 actions.append(parser.OFPActionSetField(ipv4_dst=target_rip))
-            elif src_ip == target_rip and target_rip in self.real_to_vip:
-                actions.append(parser.OFPActionSetField(ipv4_src=self.real_to_vip[target_rip]))
+            elif src_ip == target_rip:
+                # Balasan dari server diarahkan memakai vIP yang dikenal lawan bicara
+                matched_vip = next((v for (peer, v) in self.active_peers if peer == dst_ip), self.real_to_vip.get(target_rip))
+                if matched_vip:
+                    actions.append(parser.OFPActionSetField(ipv4_src=matched_vip))
 
         out_port = self.mac_to_port[dpid].get(eth.dst, ofp.OFPP_FLOOD)
         actions.append(parser.OFPActionOutput(out_port))
@@ -230,12 +268,13 @@ class RHMController(app_manager.RyuApp):
                 ipv4_dst=ip_pkt.dst
             )
             is_dns = (ip_pkt.src == DNS_SERVER_IP or ip_pkt.dst == DNS_SERVER_IP)
-            timeout = 0 if is_dns else int(self.current_interval)
-            self.add_flow(
-                dp, 10, match, actions,
-                idle_timeout=timeout,
-                hard_timeout=timeout
-            )
+            if is_dns:
+                idle_t, hard_t = 0, 0
+            elif is_grace_flow:
+                idle_t, hard_t = GRACE_IDLE, GRACE_HARD
+            else:
+                idle_t, hard_t = int(self.current_interval), GRACE_HARD
+            self.add_flow(dp, 10, match, actions, idle_timeout=idle_t, hard_timeout=hard_t)
 
         data = None if msg.buffer_id != ofp.OFP_NO_BUFFER else msg.data
         out = parser.OFPPacketOut(

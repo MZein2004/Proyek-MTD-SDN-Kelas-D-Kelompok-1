@@ -18,7 +18,7 @@ TARGET_SERVER_HOST = "h18"
 TARGET_DOMAIN = "server.mtd.local"
 
 # Interval Mutasi (detik)
-FIXED_MUTATION_INTERVAL = 15.0
+FIXED_MUTATION_INTERVAL = 30.0
 ADAPTIVE_MIN_INTERVAL = 3.0
 ADAPTIVE_MAX_INTERVAL = 30.0
 SCAN_THRESHOLD_PORTS = 5      # Jumlah port/IP unik per window sebelum memicu mutasi cepat
