@@ -1,3 +1,4 @@
+import ipaddress
 import os
 import random
 import time
@@ -14,9 +15,12 @@ from common.config import (
 )
 from common.detector import ScanDetector
 
+MTD_HOSTS_DIR = "/tmp/mtd_dns"
 MTD_HOSTS_PATH = "/tmp/mtd_dns/hosts"
 GRACE_IDLE = 30
 GRACE_HARD = 300
+ALERT_HOLD = 60.0
+VMAC = "02:00:00:00:00:fe"
 
 
 class RHMController(app_manager.RyuApp):
@@ -26,15 +30,30 @@ class RHMController(app_manager.RyuApp):
         super().__init__(*args, **kwargs)
         self.mode = os.getenv("RHM_MODE", "adaptive").lower()
         self.fixed_t = float(os.getenv("RHM_T", FIXED_MUTATION_INTERVAL))
+        self.t_base = float(os.getenv("RHM_T_BASE", max(ADAPTIVE_MAX_INTERVAL, 60.0)))
+        self.t_alert = float(os.getenv("RHM_T_ALERT", max(ADAPTIVE_MIN_INTERVAL, 10.0)))
+        random.seed(int(os.getenv("SEED", 0)))
+
+        # Gunakan VIRTUAL_POOL dari config.py, atau perluas ke /20 jika populasi terlalu kecil
+        base_pool = [ip for ip in VIRTUAL_POOL if ip != DNS_SERVER_IP]
+        if len(base_pool) < 512:
+            base_pool = [
+                str(ip) for ip in ipaddress.ip_network("10.1.0.0/20").hosts()
+                if str(ip) != DNS_SERVER_IP
+            ]
+        self.pool = base_pool
+
         self.datapaths = {}
         self.mac_to_port = {}
         self.real_to_vip = {}
         self.vip_to_real = {}
-        self.grace_vips = {}      # old_vip -> (real_ip, expire_ts)
-        self.active_peers = set() # (src_ip, vip) yang sudah berkomunikasi
+        self.grace_vips = {}         # old_vip -> (real_ip, expire_ts)
+        self.active_peers = set()    # (src_ip, vip) yang pernah berkomunikasi
+        self.peer_latest_vip = {}    # src_ip -> vip terakhir yang dipakai klien ke server
         self.rip_to_mac = {}
+
         self.detector = ScanDetector()
-        self.current_interval = self.fixed_t if self.mode == "fixed" else ADAPTIVE_MAX_INTERVAL
+        self.current_interval = self.fixed_t if self.mode == "fixed" else self.t_base
         self.last_mutation = time.time()
         self.alert_until = 0.0
         self.mutation_count = 0
@@ -46,30 +65,52 @@ class RHMController(app_manager.RyuApp):
 
         self._init_ip_mapping()
         self.monitor_thread = hub.spawn(self._monitor_loop)
-        self.logger.info(f"[RHM] Kontroler aktif dalam mode: {self.mode.upper()}")
+        self.logger.info(
+            f"[RHM] Kontroler aktif dalam mode: {self.mode.upper()} "
+            f"(pool={len(self.pool)} IP, T_fixed={self.fixed_t}s, "
+            f"T_base={self.t_base}s, T_alert={self.t_alert}s)"
+        )
 
     def _init_ip_mapping(self):
         for _, info in HOST_MAP.items():
             rip = info["real_ip"]
             self.real_to_vip[rip] = rip
             self.vip_to_real[rip] = rip
-        if self.mode != "static":
-            self._mutate_ips(reason="initial_boot")
-        else:
-            self._update_dns_record()
+
+        # Pada semua mode (termasuk static), tetapkan vIP dari ruang virtual 10.1.x.x
+        # agar pemindaian ruang vIP pada mode static tetap menemukan host (baseline).
+        self._mutate_ips(reason="initial_boot")
 
     def _mutate_ips(self, reason="timer"):
         t0 = time.perf_counter()
         now = time.time()
+
+        # Bersihkan entri masa tenggang yang sudah kedaluwarsa
         self.grace_vips = {v: info for v, info in self.grace_vips.items() if info[1] > now}
 
-        available_pool = [ip for ip in VIRTUAL_POOL if ip != DNS_SERVER_IP and ip not in self.grace_vips]
-        candidates = random.sample(available_pool, len(HOST_MAP))
+        # Simpan vIP aktif sebelumnya ke masa tenggang (kecuali mode static)
+        if self.mode != "static":
+            for old_vip, rip in self.vip_to_real.items():
+                if rip != DNS_SERVER_IP and old_vip != rip:
+                    self.grace_vips[old_vip] = (rip, now + GRACE_HARD)
 
-        # Simpan vIP lama ke masa tenggang untuk menjaga sesi panjang
-        for old_vip, rip in self.vip_to_real.items():
-            if rip != DNS_SERVER_IP and old_vip != rip:
-                self.grace_vips[old_vip] = (rip, now + GRACE_HARD)
+        # Pastikan kandidat IP yang tersedia selalu mencukupi; buang grace tertua jika penuh
+        needed = len(HOST_MAP)
+        available_pool = [
+            ip for ip in self.pool
+            if ip != DNS_SERVER_IP and ip not in self.grace_vips
+        ]
+        if len(available_pool) < needed:
+            sorted_grace = sorted(self.grace_vips.items(), key=lambda item: item[1][1])
+            to_evict = needed - len(available_pool) + 32
+            for old_v, _ in sorted_grace[:to_evict]:
+                self.grace_vips.pop(old_v, None)
+            available_pool = [
+                ip for ip in self.pool
+                if ip != DNS_SERVER_IP and ip not in self.grace_vips
+            ]
+
+        candidates = random.sample(available_pool, needed)
 
         self.real_to_vip.clear()
         self.vip_to_real.clear()
@@ -86,6 +127,7 @@ class RHMController(app_manager.RyuApp):
         self.mutation_count += 1
         self.last_mutation = now
         self._update_dns_record()
+
         dur_ms = (time.perf_counter() - t0) * 1000.0
         target_rip = HOST_MAP[TARGET_SERVER_HOST]["real_ip"]
         self.logger.info(
@@ -96,15 +138,17 @@ class RHMController(app_manager.RyuApp):
     def _update_dns_record(self):
         target_rip = HOST_MAP[TARGET_SERVER_HOST]["real_ip"]
         target_vip = self.real_to_vip[target_rip]
+        tmp_path = os.path.join(MTD_HOSTS_DIR, ".hosts.tmp")
         try:
-            os.makedirs("/tmp/mtd_dns", exist_ok=True)
-            with open(MTD_HOSTS_PATH, "w") as f:
+            os.makedirs(MTD_HOSTS_DIR, exist_ok=True)
+            with open(tmp_path, "w") as f:
+                for h_name, info in HOST_MAP.items():
+                    rip = info["real_ip"]
+                    vip = self.real_to_vip.get(rip, rip)
+                    f.write(f"{vip} {h_name}.mtd\n")
                 f.write(f"{target_vip} {TARGET_DOMAIN}\n")
-            try:
-                os.chmod(MTD_HOSTS_PATH, 0o666)
-            except OSError:
-                pass
-            os.system("sudo pkill -HUP dnsmasq 2>/dev/null || true")
+            os.chmod(tmp_path, 0o666)
+            os.replace(tmp_path, MTD_HOSTS_PATH)
         except Exception as e:
             self.logger.warning(f"Gagal memperbarui DNS: {e}")
 
@@ -117,7 +161,7 @@ class RHMController(app_manager.RyuApp):
 
             if self.mode in ("fixed", "adaptive"):
                 if self.mode == "adaptive" and now >= self.alert_until:
-                    self.current_interval = ADAPTIVE_MAX_INTERVAL
+                    self.current_interval = self.t_base
                 if now - self.last_mutation >= self.current_interval:
                     self._mutate_ips(reason=f"interval_{self.current_interval:.0f}s")
 
@@ -146,7 +190,10 @@ class RHMController(app_manager.RyuApp):
         self._prepopulate_mac_table(dp.id)
         ofp = dp.ofproto
         parser = dp.ofproto_parser
-        self.add_flow(dp, 0, parser.OFPMatch(), [parser.OFPActionOutput(ofp.OFPP_CONTROLLER, ofp.OFPCML_NO_BUFFER)])
+        self.add_flow(
+            dp, 0, parser.OFPMatch(),
+            [parser.OFPActionOutput(ofp.OFPP_CONTROLLER, ofp.OFPCML_NO_BUFFER)]
+        )
 
     @set_ev_cls(ofp_event.EventOFPStateChange, [MAIN_DISPATCHER, DEAD_DISPATCHER])
     def state_change_handler(self, ev):
@@ -181,7 +228,7 @@ class RHMController(app_manager.RyuApp):
         target_ip = arp_pkt.dst_ip
         rip, _ = self._resolve_target_rip(target_ip, arp_pkt.src_ip)
         if rip:
-            target_mac = self.rip_to_mac.get(rip, "00:00:00:00:00:12")
+            target_mac = self.rip_to_mac.get(rip, VMAC)
         elif target_ip in self.rip_to_mac:
             target_mac = self.rip_to_mac[target_ip]
         else:
@@ -228,6 +275,7 @@ class RHMController(app_manager.RyuApp):
         ip_pkt = pkt.get_protocol(ipv4.ipv4)
         tcp_pkt = pkt.get_protocol(tcp.tcp)
 
+        # Deteksi pemindaian pada mode adaptive dengan cooldown agar tidak spam mutasi
         if ip_pkt and self.mode == "adaptive" and ip_pkt.dst != DNS_SERVER_IP:
             dst_port = tcp_pkt.dst_port if tcp_pkt else 0
             target_sig = f"{ip_pkt.dst}:{dst_port}"
@@ -235,45 +283,62 @@ class RHMController(app_manager.RyuApp):
                 now = time.time()
                 if now >= self.alert_until:
                     self.logger.warning(f"[SCAN] src={ip_pkt.src} t={now:.3f}")
-                self.current_interval = ADAPTIVE_MIN_INTERVAL
-                self.alert_until = now + 60.0
-                self._mutate_ips(reason=f"scan_detected_from_{ip_pkt.src}")
+                    self.current_interval = self.t_alert
+                    self.alert_until = now + ALERT_HOLD
+                    self._mutate_ips(reason=f"scan_detected_from_{ip_pkt.src}")
+                else:
+                    self.alert_until = now + ALERT_HOLD
 
         actions = []
         target_rip = HOST_MAP[TARGET_SERVER_HOST]["real_ip"]
         is_grace_flow = False
+        drop_unmapped_vip = False
 
-        if ip_pkt and self.mode != "static":
+        if ip_pkt:
             dst_ip = ip_pkt.dst
             src_ip = ip_pkt.src
-            resolved_rip, is_grace_flow = self._resolve_target_rip(dst_ip, src_ip)
 
-            if resolved_rip == target_rip and dst_ip != target_rip:
-                self.active_peers.add((src_ip, dst_ip))
-                actions.append(parser.OFPActionSetField(ipv4_dst=target_rip))
-            elif src_ip == target_rip:
-                # Balasan dari server diarahkan memakai vIP yang dikenal lawan bicara
-                matched_vip = next((v for (peer, v) in self.active_peers if peer == dst_ip), self.real_to_vip.get(target_rip))
-                if matched_vip:
+            if dst_ip.startswith("10.1."):
+                resolved_rip, is_grace_flow = self._resolve_target_rip(dst_ip, src_ip)
+                if resolved_rip:
+                    self.active_peers.add((src_ip, dst_ip))
+                    self.peer_latest_vip[src_ip] = dst_ip
+                    actions.append(parser.OFPActionSetField(ipv4_dst=resolved_rip))
+                else:
+                    # vIP kosong atau sudah kedaluwarsa bagi penyerang -> diam/drop
+                    drop_unmapped_vip = True
+            elif src_ip == target_rip and dst_ip != DNS_SERVER_IP:
+                # Balasan dari server diarahkan memakai vIP yang sedang dipakai klien tujuan
+                matched_vip = self.peer_latest_vip.get(dst_ip, self.real_to_vip.get(target_rip))
+                if matched_vip and matched_vip != target_rip:
                     actions.append(parser.OFPActionSetField(ipv4_src=matched_vip))
+
+        if drop_unmapped_vip:
+            return
 
         out_port = self.mac_to_port[dpid].get(eth.dst, ofp.OFPP_FLOOD)
         actions.append(parser.OFPActionOutput(out_port))
 
         if out_port != ofp.OFPP_FLOOD and ip_pkt:
-            match = parser.OFPMatch(
-                in_port=in_port,
-                eth_type=ether_types.ETH_TYPE_IP,
-                ipv4_src=ip_pkt.src,
-                ipv4_dst=ip_pkt.dst
-            )
+            match_kwargs = {
+                "in_port": in_port,
+                "eth_type": ether_types.ETH_TYPE_IP,
+                "ipv4_src": ip_pkt.src,
+                "ipv4_dst": ip_pkt.dst,
+            }
+            if tcp_pkt:
+                match_kwargs["ip_proto"] = 6
+                match_kwargs["tcp_src"] = tcp_pkt.src_port
+                match_kwargs["tcp_dst"] = tcp_pkt.dst_port
+
+            match = parser.OFPMatch(**match_kwargs)
             is_dns = (ip_pkt.src == DNS_SERVER_IP or ip_pkt.dst == DNS_SERVER_IP)
-            if is_dns:
+            if is_dns or self.mode == "static":
                 idle_t, hard_t = 0, 0
             elif is_grace_flow:
                 idle_t, hard_t = GRACE_IDLE, GRACE_HARD
             else:
-                idle_t, hard_t = int(self.current_interval), GRACE_HARD
+                idle_t, hard_t = GRACE_IDLE, GRACE_HARD
             self.add_flow(dp, 10, match, actions, idle_timeout=idle_t, hard_timeout=hard_t)
 
         data = None if msg.buffer_id != ofp.OFP_NO_BUFFER else msg.data

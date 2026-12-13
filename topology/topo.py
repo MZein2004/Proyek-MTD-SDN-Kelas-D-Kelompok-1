@@ -45,15 +45,16 @@ def configure_services(net: Mininet):
 
     dns_cmd = (
         f"dnsmasq --no-daemon --no-resolv --no-hosts "
-        f"--addn-hosts={MTD_HOSTS_PATH} "
+        f"--hostsdir=/tmp/mtd_dns "
         f"--pid-file={DNSMASQ_PID_PATH} "
-        f"--local-ttl=1 --cache-size=0 "
+        f"--local-ttl=0 --cache-size=0 "
         f"--listen-address=10.0.0.16 --bind-interfaces &"
-    )
+     )
     h16.cmd(dns_cmd)
 
     for h in net.hosts:
         h.cmd("echo 'nameserver 10.0.0.16' > /etc/resolv.conf")
+        h.cmd(f"ip route replace 10.1.0.0/16 dev {h.defaultIntf()}")
 
     h18.cmd("pkill -f 'http.server 8080' 2>/dev/null || true")
     h18.cmd("mkdir -p /tmp/www && head -c 20M /dev/urandom > /tmp/www/big.bin")
