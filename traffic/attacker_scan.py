@@ -8,11 +8,11 @@ import time
 import urllib.request
 
 
-def run_scan(rounds=3, target_subnet="10.0.1.10-249", delay_sec=30, nmap_opt="-T4", out_csv="/tmp/attacker_scan.csv"):
+def run_scan(rounds=3, target_subnet="10.1.0.0/20", delay_sec=30, nmap_opt="-T4", out_csv="/tmp/attacker_scan.csv"):
     rows = []
     for r in range(1, rounds + 1):
         t0 = time.time()
-        cmd = ["nmap", "-sS", nmap_opt, "-p", "8080", "--open", target_subnet]
+        cmd = ["nmap", "-sS", nmap_opt, "-p", "8080", "--open", "--min-rate", "800", target_subnet]
         proc = subprocess.run(cmd, capture_output=True, text=True)
         t1 = time.time()
         elapsed = round(t1 - t0, 2)
