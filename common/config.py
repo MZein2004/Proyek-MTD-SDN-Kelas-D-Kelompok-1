@@ -19,7 +19,8 @@ TARGET_DOMAIN = "server.mtd.local"
 
 # Interval Mutasi (detik)
 FIXED_MUTATION_INTERVAL = 30.0
-ADAPTIVE_MIN_INTERVAL = 3.0
-ADAPTIVE_MAX_INTERVAL = 30.0
-SCAN_THRESHOLD_PORTS = 5      # Jumlah port/IP unik per window sebelum memicu mutasi cepat
-SCAN_WINDOW_SEC = 5.0
+ADAPTIVE_MIN_INTERVAL = 15.0
+ADAPTIVE_MAX_INTERVAL = 300.0
+SCAN_THRESHOLD_PORTS = 20     # Jumlah IP/tujuan unik dalam jendela deteksi
+SCAN_THRESHOLD_MISSES = 10    # Jumlah alamat kosong dalam jendela deteksi
+SCAN_WINDOW_SEC = 10.0
