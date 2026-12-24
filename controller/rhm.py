@@ -61,6 +61,8 @@ class RHMController(app_manager.RyuApp):
         self.last_mutation = time.time()
         self.alert_until = 0.0
         self.mutation_count = 0
+        self.packet_in_count = 0
+        self.packet_in_total = 0
 
         for _, info in HOST_MAP.items():
             rip = info["real_ip"]
@@ -173,6 +175,13 @@ class RHMController(app_manager.RyuApp):
             if tick % 5 == 0:
                 for dp in list(self.datapaths.values()):
                     dp.send_msg(dp.ofproto_parser.OFPTableStatsRequest(dp, 0))
+                count = self.packet_in_count
+                self.packet_in_count = 0
+                self.packet_in_total += count
+                self.logger.info(
+                    f"[PACKET_IN] interval=5 count={count} rate={count / 5.0:.2f} "
+                    f"total={self.packet_in_total} t={now:.3f}"
+                )
 
     def _prepopulate_mac_table(self, dpid):
         self.mac_to_port.setdefault(dpid, {})
@@ -270,6 +279,7 @@ class RHMController(app_manager.RyuApp):
 
     @set_ev_cls(ofp_event.EventOFPPacketIn, MAIN_DISPATCHER)
     def packet_in_handler(self, ev):
+        self.packet_in_count += 1
         msg = ev.msg
         dp = msg.datapath
         ofp = dp.ofproto

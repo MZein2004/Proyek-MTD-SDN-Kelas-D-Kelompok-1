@@ -2,6 +2,7 @@
 import csv
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -11,8 +12,18 @@ def run_scan(rounds=3, target_subnet="10.1.0.0/20", delay_sec=30, nmap_opt="-T4"
     rows = []
     for r in range(1, rounds + 1):
         t0 = time.time()
-        cmd = ["nmap", "-sn", "-n", nmap_opt, "--max-retries", "0", target_subnet]
+        cmd = [
+            "nmap",
+            "-sn",
+            "-n",
+            *shlex.split(nmap_opt),
+            "--max-retries",
+            "0",
+            target_subnet,
+        ]
         proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode:
+            raise RuntimeError(f"nmap failed ({proc.returncode}): {proc.stderr.strip()}")
         t1 = time.time()
         elapsed = round(t1 - t0, 2)
 
@@ -52,4 +63,11 @@ if __name__ == "__main__":
     out = sys.argv[2] if len(sys.argv) > 2 else "/tmp/attacker_scan.csv"
     dly = int(sys.argv[3]) if len(sys.argv) > 3 else 30
     opt = sys.argv[4] if len(sys.argv) > 4 else "-T4"
-    run_scan(rounds=rnd, delay_sec=dly, nmap_opt=opt, out_csv=out)
+    target = sys.argv[5] if len(sys.argv) > 5 else "10.1.0.0/20"
+    run_scan(
+        rounds=rnd,
+        delay_sec=dly,
+        nmap_opt=opt,
+        target_subnet=target,
+        out_csv=out,
+    )
