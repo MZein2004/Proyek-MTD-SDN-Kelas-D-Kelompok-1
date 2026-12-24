@@ -5,29 +5,35 @@ import re
 import subprocess
 import sys
 import time
-import urllib.request
 
 
 def run_scan(rounds=3, target_subnet="10.1.0.0/20", delay_sec=30, nmap_opt="-T4", out_csv="/tmp/attacker_scan.csv"):
     rows = []
     for r in range(1, rounds + 1):
         t0 = time.time()
-        cmd = ["nmap", "-sS", nmap_opt, "-p", "8080", "--open", "--min-rate", "800", target_subnet]
+        cmd = ["nmap", "-sn", "-n", nmap_opt, "--max-retries", "0", target_subnet]
         proc = subprocess.run(cmd, capture_output=True, text=True)
         t1 = time.time()
         elapsed = round(t1 - t0, 2)
 
-        discovered_ips = re.findall(r"Nmap scan report for (?:[^\s]+ \()?(\d+\.\d+\.\d+\.\d+)\)?", proc.stdout)
+        discovered_ips = re.findall(
+            r"^Nmap scan report for (\d+\.\d+\.\d+\.\d+)$",
+            proc.stdout,
+            re.MULTILINE,
+        )
+        discovered_ips = sorted(set(discovered_ips))
+        discovered_ips = [ip for ip in discovered_ips if ip != "10.1.15.253"]
         time.sleep(delay_sec)
 
         valid_count = 0
         for ip in discovered_ips:
-            try:
-                with urllib.request.urlopen(f"http://{ip}:8080/", timeout=1.5) as resp:
-                    if resp.status == 200:
-                        valid_count += 1
-            except Exception:
-                pass
+            ping = subprocess.run(
+                ["ping", "-c", "1", "-W", "1", ip],
+                capture_output=True,
+                text=True,
+            )
+            if ping.returncode == 0:
+                valid_count += 1
 
         rows.append([r, round(t0, 3), round(t1, 3), elapsed, len(discovered_ips), valid_count, delay_sec])
         time.sleep(2.0)

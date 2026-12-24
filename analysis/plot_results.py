@@ -11,8 +11,10 @@ if CURRENT_DIR not in sys.path:
 
 try:
     from mc_model import simulate as mc_simulate
+    from mc_model import simulate_adaptive as mc_simulate_adaptive
 except ImportError:
     mc_simulate = None
+    mc_simulate_adaptive = None
 
 
 def parse_pidstat_cpu(cpu_path):
@@ -98,8 +100,13 @@ def analyze_folder(base_dir, label, mode_raw, pool_size=240, is_m8=False):
             rows = list(csv.DictReader(f))
         tot_found = sum(int(r["hosts_discovered"]) for r in rows)
         tot_valid = sum(int(r["hosts_still_valid"]) for r in rows)
-        metrics["p_found"] = tot_found / len(rows) if rows else 0.0
-        metrics["p_valid"] = (tot_valid / tot_found) if tot_found > 0 else 0.0
+        mutated_hosts = 17
+        metrics["p_found"] = (
+            tot_found / (len(rows) * mutated_hosts) if rows else 0.0
+        )
+        metrics["p_valid"] = (
+            tot_valid / tot_found if tot_found > 0 else 0.0
+        )
         rates = [
             float(pool_size) / float(r["scan_duration_s"])
             for r in rows if float(r["scan_duration_s"]) > 0
@@ -241,7 +248,7 @@ def generate_charts(attack_results, m8_results):
         mode_to_T = {
             "static": float("inf"),
             "fixed": t_fixed_env,
-            "adaptive": 10.0,
+            "adaptive": float(os.getenv("RHM_T_ALERT", 15.0)),
         }
 
         print("=" * 68)
@@ -253,7 +260,28 @@ def generate_charts(attack_results, m8_results):
 
         for r in attack_results:
             t_val = mode_to_T.get(r["mode_raw"], 30.0)
-            mc_pf, mc_pv = mc_simulate(N=240, H=1, rate=avg_rate, T=t_val, delay=delay_s, runs=1000, seed=42)
+            if r["mode_raw"] == "adaptive" and mc_simulate_adaptive is not None:
+                mc_pf, mc_pv = mc_simulate_adaptive(
+                    N=4093,
+                    H=17,
+                    rate=avg_rate,
+                    T_base=float(os.getenv("RHM_T_BASE", 300.0)),
+                    T_alert=t_val,
+                    alert_hold=60.0,
+                    delay=delay_s,
+                    runs=1000,
+                    seed=42,
+                )
+            else:
+                mc_pf, mc_pv = mc_simulate(
+                    N=4093,
+                    H=17,
+                    rate=avg_rate,
+                    T=t_val,
+                    delay=delay_s,
+                    runs=1000,
+                    seed=42,
+                )
             mc_pf_list.append(mc_pf)
             mc_pv_list.append(mc_pv)
             emu_pf_list.append(r["p_found"])
@@ -280,7 +308,7 @@ def generate_charts(attack_results, m8_results):
         ax_l.bar(x - 0.5 * w, mc_pf_list, w, label="Monte Carlo P(ditemukan)", color="#8FAADC", hatch="//")
         ax_l.bar(x + 0.5 * w, emu_pv_list, w, label="Emulasi P(valid)", color="#DD8452")
         ax_l.bar(x + 1.5 * w, mc_pv_list, w, label="Monte Carlo P(valid)", color="#F4B183", hatch="//")
-        ax_l.set_title(f"Perbandingan Mode (N=240, r≈{avg_rate:.0f} IP/s, Δ={delay_s:.0f}s)")
+        ax_l.set_title(f"Perbandingan Mode (N=4093, r≈{avg_rate:.0f} IP/s, Δ={delay_s:.0f}s)")
         ax_l.set_xticks(x)
         ax_l.set_xticklabels(modes)
         ax_l.set_ylim(0, 1.2)

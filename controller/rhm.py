@@ -30,8 +30,8 @@ class RHMController(app_manager.RyuApp):
         super().__init__(*args, **kwargs)
         self.mode = os.getenv("RHM_MODE", "adaptive").lower()
         self.fixed_t = float(os.getenv("RHM_T", FIXED_MUTATION_INTERVAL))
-        self.t_base = float(os.getenv("RHM_T_BASE", max(ADAPTIVE_MAX_INTERVAL, 60.0)))
-        self.t_alert = float(os.getenv("RHM_T_ALERT", max(ADAPTIVE_MIN_INTERVAL, 10.0)))
+        self.t_base = float(os.getenv("RHM_T_BASE", ADAPTIVE_MAX_INTERVAL))
+        self.t_alert = float(os.getenv("RHM_T_ALERT", ADAPTIVE_MIN_INTERVAL))
         random.seed(int(os.getenv("SEED", 0)))
 
         # Gunakan VIRTUAL_POOL dari config.py, atau perluas ke /20 jika populasi terlalu kecil
@@ -52,7 +52,11 @@ class RHMController(app_manager.RyuApp):
         self.peer_latest_vip = {}    # src_ip -> vip terakhir yang dipakai klien ke server
         self.rip_to_mac = {}
 
-        self.detector = ScanDetector()
+        self.detector = ScanDetector(
+            window=float(os.getenv("SCAN_WINDOW_SEC", 10.0)),
+            max_targets=int(os.getenv("SCAN_MAX_TARGETS", 20)),
+            max_misses=int(os.getenv("SCAN_MAX_MISSES", 10)),
+        )
         self.current_interval = self.fixed_t if self.mode == "fixed" else self.t_base
         self.last_mutation = time.time()
         self.alert_until = 0.0
@@ -250,6 +254,20 @@ class RHMController(app_manager.RyuApp):
         dp.send_msg(out)
         return True
 
+    def _on_adaptive_probe(self, src_ip, target_ip, miss=False):
+        if self.mode != "adaptive":
+            return
+        target_sig = target_ip
+        if self.detector.record_probe(src_ip, target_sig, miss=miss):
+            now = time.time()
+            if now >= self.alert_until:
+                self.logger.warning(f"[SCAN] src={src_ip} t={now:.3f}")
+                self.current_interval = self.t_alert
+                self.alert_until = now + ALERT_HOLD
+                self._mutate_ips(reason=f"scan_detected_from_{src_ip}")
+            else:
+                self.alert_until = now + ALERT_HOLD
+
     @set_ev_cls(ofp_event.EventOFPPacketIn, MAIN_DISPATCHER)
     def packet_in_handler(self, ev):
         msg = ev.msg
@@ -269,6 +287,10 @@ class RHMController(app_manager.RyuApp):
 
         arp_pkt = pkt.get_protocol(arp.arp)
         if arp_pkt and arp_pkt.opcode == arp.ARP_REQUEST:
+            if arp_pkt.dst_ip.startswith("10.1."):
+                resolved_rip = self.vip_to_real.get(arp_pkt.dst_ip)
+                miss = resolved_rip is None and arp_pkt.dst_ip not in self.grace_vips
+                self._on_adaptive_probe(arp_pkt.src_ip, arp_pkt.dst_ip, miss=miss)
             if self._reply_proxy_arp(dp, in_port, eth, arp_pkt):
                 return
 
@@ -279,15 +301,12 @@ class RHMController(app_manager.RyuApp):
         if ip_pkt and self.mode == "adaptive" and ip_pkt.dst != DNS_SERVER_IP:
             dst_port = tcp_pkt.dst_port if tcp_pkt else 0
             target_sig = f"{ip_pkt.dst}:{dst_port}"
-            if self.detector.record_probe(ip_pkt.src, target_sig):
-                now = time.time()
-                if now >= self.alert_until:
-                    self.logger.warning(f"[SCAN] src={ip_pkt.src} t={now:.3f}")
-                    self.current_interval = self.t_alert
-                    self.alert_until = now + ALERT_HOLD
-                    self._mutate_ips(reason=f"scan_detected_from_{ip_pkt.src}")
-                else:
-                    self.alert_until = now + ALERT_HOLD
+            resolved_rip = self.vip_to_real.get(ip_pkt.dst)
+            if ip_pkt.dst.startswith("10.1.") and resolved_rip is None:
+                miss = ip_pkt.dst not in self.grace_vips
+            else:
+                miss = False
+            self._on_adaptive_probe(ip_pkt.src, target_sig, miss=miss)
 
         actions = []
         target_rip = HOST_MAP[TARGET_SERVER_HOST]["real_ip"]
